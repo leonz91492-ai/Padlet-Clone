@@ -17,7 +17,16 @@
         @media (min-width: 1280px) { .masonry-grid { column-count: 4; } }
     </style>
 </head>
-<body class="bg-slate-100 font-sans text-slate-800 min-h-screen">
+<body class="bg-slate-100 font-sans text-slate-800 min-h-screen relative">
+
+    <!-- 浮動錯誤提示 (提升 z-index 確保絕對不會被 Modal 遮擋) -->
+    <div id="error-container" class="fixed top-6 left-1/2 transform -translate-x-1/2 w-full max-w-lg px-4 z-[100] hidden transition-all duration-300">
+        <div class="bg-red-50 text-red-600 p-4 rounded-xl border border-red-200 shadow-2xl flex items-start gap-3">
+            <span class="text-xl leading-none mt-0.5">⚠️</span> 
+            <span id="error-text" class="flex-1 text-sm font-medium leading-relaxed"></span>
+            <button onclick="document.getElementById('error-container').classList.add('hidden')" class="text-red-400 hover:text-red-600 text-2xl leading-none">&times;</button>
+        </div>
+    </div>
 
     <!-- 全螢幕載入/錯誤畫面 -->
     <div id="loading-screen" class="fixed inset-0 bg-slate-50/90 backdrop-blur-sm flex items-center justify-center z-50 transition-all">
@@ -40,13 +49,6 @@
         </div>
     </header>
 
-    <!-- 錯誤提示 -->
-    <div id="error-container" class="max-w-7xl mx-auto px-4 mt-4 hidden">
-        <div class="bg-red-50 text-red-600 p-4 rounded-xl border border-red-100 flex items-center gap-2">
-            <span>⚠️</span> <span id="error-text"></span>
-        </div>
-    </div>
-
     <!-- 主要內容區 (瀑布流) -->
     <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <div id="empty-state" class="text-center py-20 text-slate-500 hidden">
@@ -61,7 +63,7 @@
     </main>
 
     <!-- 新增貼文 Modal -->
-    <div id="modal" class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50 hidden opacity-0 transition-opacity duration-200">
+    <div id="modal" class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-40 hidden opacity-0 transition-opacity duration-200">
         <div class="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden transform scale-95 transition-transform duration-200" id="modal-content">
             <div class="px-6 py-4 border-b border-slate-100 flex justify-between items-center">
                 <h2 class="text-lg font-bold text-slate-800">分享你的回饋或檔案連結</h2>
@@ -105,7 +107,6 @@
         import { getFirestore, collection, onSnapshot, addDoc, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // === 1. 系統初始化設定 ===
-        // 這是你專屬的 Firebase 設定
         const myFirebaseConfig = {
             apiKey: "AIzaSyABNNAlh7GGeBl5RKSmTKBKG5icq6HX2p0",
             authDomain: "padlet-clone-6924c.firebaseapp.com",
@@ -115,8 +116,6 @@
             appId: "1:108242595648:web:9317c16bf81ce0c3c554a5",
         };
         
-        // 【環境自動切換】：判斷是否在目前的預覽環境中。若是，強制使用系統測試設定以避免預覽畫面報錯。
-        // 當您將此檔案上傳到 Github Pages 時，會自動使用您專屬的 myFirebaseConfig。
         const isPreviewEnv = typeof __firebase_config !== 'undefined';
         const firebaseConfig = isPreviewEnv ? JSON.parse(__firebase_config) : myFirebaseConfig;
 
@@ -344,7 +343,7 @@
             }
         }
 
-        // === 6. 提交表單邏輯 ===
+        // === 6. 提交表單邏輯 (加入防卡死機制) ===
         postForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             if (!currentUser) return;
@@ -358,22 +357,38 @@
 
             try {
                 const postsRef = collection(db, 'artifacts', appId, 'public', 'data', 'workshop_posts');
-                await addDoc(postsRef, {
-                    author: inputAuthor.value.trim() || '匿名學員',
-                    content: content,
-                    linkUrl: inputLink.value.trim(),
-                    userId: currentUser.uid,
-                    timestamp: Date.now()
-                });
+                
+                // 【核心修正】：設定 10 秒逾時中斷機制
+                // Firebase 在連線有問題時會無限期等待，這裡強制超過 10 秒即判斷為失敗
+                const timeoutPromise = new Promise((_, reject) => 
+                    setTimeout(() => reject(new Error('TIMEOUT')), 10000)
+                );
+
+                await Promise.race([
+                    addDoc(postsRef, {
+                        author: inputAuthor.value.trim() || '匿名學員',
+                        content: content,
+                        linkUrl: inputLink.value.trim(),
+                        userId: currentUser.uid,
+                        timestamp: Date.now()
+                    }),
+                    timeoutPromise
+                ]);
+                
                 closeModal();
             } catch (err) {
                 console.error("發布錯誤:", err);
-                if (err.code === 'permission-denied') {
-                    showError("<strong>發布失敗：</strong>資料庫權限不足，請確認 Firestore 的 Rules 是否已開放寫入。", true);
+                
+                // 依據不同的錯誤給予精確提示
+                if (err.message === 'TIMEOUT') {
+                    showError("<strong>連線逾時 (超過10秒)：</strong><br>伺服器無回應，按鈕已恢復。請檢查您的網路，或確認是否已在 Firebase 建立資料庫。", true);
+                } else if (err.code === 'permission-denied') {
+                    showError("<strong>發布失敗：</strong><br>資料庫寫入權限不足，請確認 Firestore 的 Rules 設定。", true);
                 } else {
                     showError("發布失敗，請確認網路連線。");
                 }
             } finally {
+                // 無論成功或失敗，必定還原按鈕狀態
                 btnSubmit.innerHTML = originalBtnHtml;
                 btnSubmit.disabled = false;
             }
